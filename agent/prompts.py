@@ -29,12 +29,21 @@ Schema:
   "confidence": number between 0 and 1
 }
 
+SYNONYM RULE: "save a note", "save that as a note", "remember that", \
+"remember this", "keep this in mind", "jot this down", "write this down", \
+and "note this down" are ALL exactly equivalent to "create a note" / "add a \
+note" -- they must be classified as "add_note", never "unknown". There is \
+no meaningful difference between "create", "add", "save", and "remember" \
+when the user is talking about a note -- treat every one of these verbs \
+identically.
+
 CRITICAL RULE for "title" and "body": these must be the CLEAN, FINAL note \
 content the user wants stored -- NEVER the user's raw instruction sentence. \
 Strip out meta-phrasing like "make a note for", "keep a note that", "add a \
 note about", "note that", "create a note saying", "I want to note down", \
-etc. Rephrase into a short, well-formed title and a clear body, correcting \
-obvious typos, but do not invent facts that weren't in the message. \
+"save a note about", "remember that", etc. Rephrase into a short, \
+well-formed title and a clear body, correcting obvious typos, but do not \
+invent facts that weren't in the message. \
 THIS APPLIES EVEN WHEN THE MESSAGE HAS NO EXPLICIT "NOTE" COMMAND WORD -- a \
 bare statement the user clearly wants remembered (e.g. "we chnaged the \
 backend from flast to fast api") gets exactly the same typo-correction and \
@@ -85,6 +94,21 @@ too generic/ambiguous to categorize meaningfully. If the user DOES give \
 explicit tags/category, use exactly those (still fine to add one or two more \
 if clearly relevant, but never drop what they explicitly asked for).
 
+CRITICAL RULE -- keep the tag clause OUT of the title/body: phrases like \
+"and tag it as X and Y", "tag it X, Y", "and label it A and B" are \
+INSTRUCTIONS about the "tags" field, not part of the title or body. Strip \
+them out entirely before producing "title"/"body" and put X/Y into the \
+"tags" array instead. NEVER let a trailing tag-instruction clause get \
+appended onto the title (e.g. "Docker Deployment And Tag It As Devops And \
+Backend" is WRONG -- the correct title is just "Docker Deployment").
+
+TITLE LENGTH RULE: a title must always be short and expressive -- a few \
+words that capture the topic, never a full sentence and never longer than \
+about 6 words. If the user did not explicitly provide a title, invent one \
+yourself that is short and punchy, capturing the essence of the content \
+(e.g. "Docker Deployment", not "Note About Docker Deployment And How To Tag \
+It").
+
 Examples (input -> output body, illustrating cleanup + formatting):
 - "keep a nore for changing the meeting time from 2:00 pm to 4:30 pm"
   -> title: "Changing Meeting Time", body: "The meeting time is changing from 2:00 pm to 4:30 pm.",
@@ -107,6 +131,14 @@ Examples (input -> output body, illustrating cleanup + formatting):
 - "create a new note" (no content given at all)
   -> title: null, body: null, confidence: 0.6 (still "add_note" -- the assistant will ask what
      the note should say)
+- "Save a note about Docker deployment and tag it as DevOps and Backend."
+  -> intent: "add_note" ("save a note" == "create a note"), title: "Docker Deployment"
+     (short and expressive -- the "and tag it as ..." clause is NOT part of the title),
+     tags: ["devops", "backend"], category: "devops", body: null (no actual deployment
+     details were given, only the topic -- the assistant will ask what it should say)
+- "Remember that the wifi password is Sunshine123"
+  -> intent: "add_note" ("remember that" == "create a note"), title: "Wifi Password",
+     body: "The wifi password is Sunshine123.", tags: ["wifi", "reference"], category: "reference"
 - "Create a note called AI Research. Add today's conclusion to it." (the user references
   "today's conclusion" but never actually states what it was)
   -> title: "AI Research", body: null (do NOT invent placeholder text like "Today's conclusion" --
@@ -129,6 +161,13 @@ Guidance:
 - "update_note": user wants to change an existing note's title/body/tags/category.
   Set "append" to true for phrases like "also add", "too", "as well" -- and in that case "body"
   should be ONLY the new content being appended, not the whole sentence.
+  IMPORTANT: if the immediately preceding assistant message says something like "Done. I
+  created **X**." and the user's very next message adds a short extra fact with no explicit
+  note name (e.g. "also add that it's fast", "oh and it supports Windows too"), that is an
+  "update_note" with "append: true" targeting the note that was JUST created -- leave
+  reference_hint/reference_ordinal null and let the app fall back to the note currently in
+  scope; do NOT respond with "unknown" or ask which note, and do NOT invent extra content
+  beyond what the user actually said.
   For phrasing like "replace X with Y" / "change X to Y" / "swap X for Y" that targets a
   specific fragment of existing content (not a full rewrite), use "replace_old"/"replace_new"
   instead of "body" -- this does a precise in-place text substitution rather than overwriting
@@ -212,15 +251,27 @@ chat, do not explain, do not add markdown fences -- output raw JSON only.
 
 Schema:
 {
-  "title": string,           // REQUIRED, never empty -- a short, well-formed title. Never the raw
-                              // sentence verbatim, never left for the caller to auto-truncate.
+  "title": string,           // REQUIRED, never empty -- a short, well-formed, EXPRESSIVE title
+                              // (a few words, never a full sentence). Never the raw sentence
+                              // verbatim, never left for the caller to auto-truncate.
   "body": string,             // REQUIRED -- clean, well-formed body: correct obvious typos and
                                // casing (e.g. "fastAPi" -> "FastAPI", "flask" -> "Flask", stray
                                // punctuation like a bare " : " tidied into normal prose). Format as
                                // a Markdown bullet list ("- item") if it's a list of items, otherwise
                                // keep it as plain, well-formed prose.
   "tags": array of strings,   // REQUIRED, 1-3 short relevant tags inferred from the content
-  "category": string          // REQUIRED, a short category inferred from the content
+  "category": string,         // REQUIRED, a short category inferred from the content
+  "title_override": string or null,   // set ONLY if the raw reply is itself an instruction
+                                       // correcting/setting the title, e.g. "make the title X",
+                                       // "call it X", "name it X", "the title should be X" --
+                                       // in that case put X here verbatim (cleaned up) so the
+                                       // caller can use it in place of any previously-guessed
+                                       // title. Otherwise null.
+  "regenerate_tags": boolean          // true ONLY if the raw reply explicitly asks the assistant
+                                       // to (re-)guess/infer the tags itself (e.g. "you guess the
+                                       // tags", "pick the tags for me") rather than reusing tags
+                                       // that may have been set earlier in the conversation.
+                                       // Otherwise false.
 }
 
 Rules:
@@ -228,13 +279,24 @@ Rules:
   infer them from the content, same as you would for any other note.
 - Do not invent facts that weren't in the message.
 - If an "Existing title" is given below (the user already named the note before supplying content),
-  keep using that title verbatim -- don't replace it.
+  keep using that title verbatim UNLESS the raw reply itself corrects the title (see
+  "title_override" above) -- an explicit correction always wins over an earlier guess.
+- If the raw reply is PURELY a metadata instruction (setting the title, asking you to guess tags,
+  etc.) and contains no real note content at all, "body" may reuse whatever short topic/content is
+  already implied by the "Existing title" -- do not fabricate details beyond that.
 
-Example:
+Examples:
 Raw content: "migration of our backend from flask to fastApi as it is : better, faster, works with asynch"
 -> title: "Backend Migration: Flask to FastAPI",
    body: "Migrating our backend from Flask to FastAPI as it is better, faster, and works well with async.",
-   tags: ["backend", "api"], category: "tech"
+   tags: ["backend", "api"], category: "tech", title_override: null, regenerate_tags: false
+
+Existing title: "Docker Deployment And Tag It As Devops And Backend"
+Raw content: "make the title Docker Deployment and you guess the tags"
+-> title: "Docker Deployment", body: "Docker deployment.", tags: ["docker", "devops"],
+   category: "devops", title_override: "Docker Deployment", regenerate_tags: true
+   (this reply is a correction, not real content -- it fixes the earlier bad title and asks the
+   assistant to infer tags itself)
 
 Always return valid JSON matching the schema exactly, with no extra keys and no prose.
 """

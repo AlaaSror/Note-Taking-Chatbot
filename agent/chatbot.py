@@ -137,9 +137,17 @@ class NoteChatbot:
         raw_reply = user_message.strip()
         cleaned = clean_note_content_llm(raw_reply, existing_title=pending.title)
         if cleaned:
-            title = pending.title or cleaned.get("title")
+            # An explicit correction in this reply ("make the title X", "call
+            # it X") always wins over whatever title was guessed earlier --
+            # even if that earlier guess was wrong (e.g. it accidentally
+            # swallowed a trailing "...and tag it as X" clause).
+            title_override = cleaned.get("title_override")
+            title = title_override or pending.title or cleaned.get("title")
             body = cleaned.get("body") or raw_reply
-            tags = pending.tags or list(cleaned.get("tags") or [])
+            if cleaned.get("regenerate_tags"):
+                tags = list(cleaned.get("tags") or [])
+            else:
+                tags = pending.tags or list(cleaned.get("tags") or [])
             category = pending.category or cleaned.get("category")
         else:
             # No LLM provider configured (or the call failed) -- fall back to
@@ -654,12 +662,14 @@ class NoteChatbot:
                 return [resolved]
 
         # Explicit title/hint reference -> search the DB, not just memory,
-        # so "delete my standup note" works even without prior context.
+        # so "delete my standup note" works even without prior context. If
+        # the user named a SPECIFIC note and nothing matches, stop here --
+        # don't silently fall back to whatever was last discussed, or we
+        # risk updating/deleting the wrong note entirely.
         if parsed.reference_hint:
             with get_session() as session:
                 matches = search_service.find_by_title_fragment(session, parsed.reference_hint)
-            if matches:
-                return matches
+            return matches or None
 
         # Fall back to whatever was last discussed in this conversation.
         if self.memory.last_mentioned_notes:

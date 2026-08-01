@@ -158,6 +158,16 @@ def _find_quoted_or_hinted_title(text: str) -> Optional[str]:
     )
     if m:
         return m.group(1).strip()
+    # "delete the note about the old office address" / "update the note on
+    # standup" -> "the old office address" / "standup". Checked after the
+    # "my/the X note" form above since that's the more specific pattern.
+    m = re.search(
+        r"\bnote\s+(?:about|on|for|called|titled)\s+(.+?)(?=[.!?]|$)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).strip()
     return None
 
 
@@ -165,11 +175,35 @@ def _extract_hashtag_tags(text: str) -> list[str]:
     return re.findall(r"#(\w+)", text)
 
 
+_TAG_CLAUSE_RE = re.compile(
+    r"\s*,?\s*(?:and\s+)?(?:tag|label)\s+it\s+(?:as\s+)?(.+)$", re.IGNORECASE
+)
+
+
+def _extract_tag_clause(text: str) -> tuple[str, list[str]]:
+    """Strip a trailing "...and tag it as X and Y" / "tag it X, Y" clause
+    out of ``text``, returning (remaining_text, tags). This keeps tag
+    instructions from leaking into a guessed title or body.
+    """
+    match = _TAG_CLAUSE_RE.search(text)
+    if not match:
+        return text, []
+    remaining = text[: match.start()].strip().rstrip(".!,")
+    tag_part = match.group(1).strip().rstrip(".!")
+    tags = [
+        t.strip().lower()
+        for t in re.split(r"\s*(?:,|and)\s*", tag_part)
+        if t.strip()
+    ]
+    return remaining, tags
+
+
 _PREFIX_PHRASES = [
-    r"^(?:please\s+)?(?:can you\s+)?(?:keep|make|create|add|write|jot down|note down)\s+"
+    r"^(?:please\s+)?(?:can you\s+)?(?:keep|make|create|add|save|write|jot down|note down)\s+"
     r"(?:a\s+)?note\s+(?:for|about|on|that|saying)?\s*:?\s*",
     r"^note\s+that\s*:?\s*",
     r"^(?:i want to |i'd like to )?note down\s*:?\s*",
+    r"^remember\s+(?:that|this)\s*:?\s*",
 ]
 
 
@@ -285,23 +319,45 @@ def parse_intent_rules(user_message: str) -> ParsedIntent:
     if is_question or is_search_verb:
         return ParsedIntent(intent="search_notes", search_query=text, confidence=0.65)
 
-    if re.search(r"\b(create|add|new note|make a note|note that|note down)\b", lowered) and not re.search(
-        r"\badd\b.*\btoo\b", lowered
-    ):
+    if re.search(
+        r"\b(create|add|save|remember|new note|make a note|note that|note down)\b", lowered
+    ) and not re.search(r"\balso\s+add\b|\badd\b.*\b(too|as well)\b", lowered):
         # Capture a title after "titled X"/"called X", but stop before any
-        # trailing "with the content ..." / "with content ..." clause so we
-        # don't swallow the note's body into the title.
+        # trailing "with the content ..." / "with content ..." or
+        # "tag it as ..." clause so we don't swallow the note's body or its
+        # tag instructions into the title.
+        # "titled X" / "called X" name an EXACT title -- capture through to
+        # end of clause. "about X" / "on X" name a TOPIC, which may be
+        # immediately followed by the actual content (e.g. "note about the
+        # team standup, we agreed to move it to Tuesdays") -- for those,
+        # stop at the first comma/dash/semicolon too, so real content isn't
+        # swallowed into the title and lost.
         title_match = re.search(
-            r"note (?:about|on|titled|called)\s+(.+?)"
-            r"(?=[.!?]|\s+with\s+(?:the\s+)?content\b|$)",
+            r"note (?:titled|called)\s+(.+?)"
+            r"(?=[.!?]|\s+with\s+(?:the\s+)?content\b"
+            r"|\s*,?\s*(?:and\s+)?(?:tag|label)\s+it\b|$)",
             text,
             flags=re.IGNORECASE,
         )
+        if not title_match:
+            title_match = re.search(
+                r"note (?:about|on)\s+(.+?)"
+                r"(?=[.!?,;]|\s+[-\u2013\u2014]\s+"
+                r"|\s+with\s+(?:the\s+)?content\b"
+                r"|\s*,?\s*(?:and\s+)?(?:tag|label)\s+it\b|$)",
+                text,
+                flags=re.IGNORECASE,
+            )
         title = title_match.group(1).strip().title() if title_match else None
+        explicit_tags = list(tags)
+        title, tag_clause_tags = _extract_tag_clause(title) if title else (title, [])
+        explicit_tags = explicit_tags or tag_clause_tags
         body_match = re.search(r"with\s+(?:the\s+)?content\s+(.+)", text, flags=re.IGNORECASE)
 
         if body_match:
             body = body_match.group(1).strip()
+            body, extra_tags = _extract_tag_clause(body)
+            explicit_tags = explicit_tags or extra_tags
         else:
             if title_match:
                 # Only look at whatever comes AFTER the "note called X"
@@ -313,6 +369,9 @@ def parse_intent_rules(user_message: str) -> ParsedIntent:
                 # phrasing first, so the checks below see whatever content
                 # (if any) actually follows it.
                 remainder = _strip_instruction_prefix(text)
+
+            remainder, extra_tags = _extract_tag_clause(remainder)
+            explicit_tags = explicit_tags or extra_tags
 
             if not remainder:
                 body = None  # e.g. "create a note called AI Research" -- no content yet
@@ -330,15 +389,23 @@ def parse_intent_rules(user_message: str) -> ParsedIntent:
             else:
                 body = remainder
         return ParsedIntent(
-            intent="add_note", title=title, body=body, tags=tags, confidence=0.6
+            intent="add_note", title=title, body=body, tags=explicit_tags, confidence=0.6
         )
 
     if re.search(r"\b(too|also|as well)\b", lowered) and re.search(
         r"\b(add|include)\b", lowered
     ):
+        append_match = re.search(
+            r"\b(?:also\s+)?(?:add|include)\s+(?:that\s+)?(.+?)(?:\s+(?:too|as well))?\.?$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        append_body = (append_match.group(1).strip() if append_match else text) or text
+        if append_body:
+            append_body = append_body[0].upper() + append_body[1:]
         return ParsedIntent(
             intent="update_note",
-            body=text,
+            body=append_body,
             append=True,
             reference_ordinal=ordinal,
             reference_hint=hint,
