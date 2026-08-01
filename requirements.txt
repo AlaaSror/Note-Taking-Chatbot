@@ -1,0 +1,6 @@
+streamlit>=1.38.0
+sqlalchemy>=2.0.30
+anthropic>=0.34.0
+groq>=0.11.0
+python-dateutil>=2.9.0
+python-dotenv>=1.0.1
